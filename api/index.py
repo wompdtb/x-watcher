@@ -26,10 +26,40 @@ if ROOT_DIR not in sys.path:
 import db
 import monitor
 
+class _VercelPathFixMiddleware:
+    """Vercel rewrite 経由で PATH_INFO が /api/index.py になった場合に本来のパスへ復元する。"""
+
+    def __init__(self, wsgi_app):
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO") or "/"
+        if path in ("/api/index.py", "/api/index"):
+            original = (
+                environ.get("HTTP_X_FORWARDED_URI")
+                or environ.get("HTTP_X_MATCHED_PATH")
+                or ""
+            )
+            original_path = original.split("?", 1)[0].strip() if original else ""
+            if not original_path or original_path in ("/api/index.py", "/api/index"):
+                environ["PATH_INFO"] = "/"
+            else:
+                environ["PATH_INFO"] = original_path if original_path.startswith("/") else f"/{original_path}"
+        return self.wsgi_app(environ, start_response)
+
+
 app = Flask(__name__)
+app.wsgi_app = _VercelPathFixMiddleware(app.wsgi_app)
 JST = timezone(timedelta(hours=9))
 SESSION_COOKIE_NAME = "xw_session"
 SESSION_MAX_AGE_SEC = 14 * 24 * 60 * 60  # 14日間
+
+
+def _is_api_route(path: str) -> bool:
+    return (
+        path in ("/api/health", "/api/run_now", "/api/detect_selector", "/api/test_selector")
+        or path.startswith("/api/job/")
+    )
 
 
 def _is_vercel() -> bool:
@@ -719,13 +749,13 @@ def enforce_auth():
     if path == "/api/health":
         return None
     if _is_vercel() and not _get_admin_password():
-        if path.startswith("/api/"):
+        if _is_api_route(path):
             return jsonify({"ok": False, "error": "ADMIN_PASSWORD が未設定です"}), 503
         return make_response(SETUP_REQUIRED_HTML, 503)
     if path in ("/login", "/logout"):
         return None
     if not _is_authenticated():
-        if path.startswith("/api/"):
+        if _is_api_route(path):
             return jsonify({"ok": False, "error": "認証が必要です"}), 401
         return redirect(url_for("login"))
     return None
