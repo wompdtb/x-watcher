@@ -57,7 +57,14 @@ SESSION_MAX_AGE_SEC = 14 * 24 * 60 * 60  # 14日間
 
 def _is_api_route(path: str) -> bool:
     return (
-        path in ("/api/health", "/api/run_now", "/api/detect_selector", "/api/test_selector")
+        path in (
+            "/api/health",
+            "/api/run_now",
+            "/api/detect_selector",
+            "/api/test_selector",
+            "/api/rss/run_now",
+            "/api/rss/test_notify",
+        )
         or path.startswith("/api/job/")
     )
 
@@ -304,6 +311,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .b-wh { background: #cffafe; color: #155e75; }
   .b-fail { background: #fee2e2; color: #b91c1c; }
   .b-ok { background: #dcfce7; color: #166534; }
+  .nav-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .nav-tab { padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; text-decoration: none; background: #fff; color: #334155; border: 1px solid var(--border); }
+  .nav-tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
   .actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: nowrap; }
   @media (max-width: 768px) {
     body { padding: 10px; }
@@ -323,6 +333,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <a href="{{ url_for('logout') }}" class="btn btn-outline btn-sm">ログアウト</a>
       {% endif %}
     </div>
+  </div>
+
+  <div class="nav-tabs">
+    <a href="{{ url_for('index') }}" class="nav-tab active">🛒 ECサイト監視</a>
+    <a href="{{ url_for('rss_index') }}" class="nav-tab">📰 海外ニュースRSS</a>
   </div>
 
   <div class="status-pills">
@@ -1113,6 +1128,463 @@ def api_job(job_id: int):
     if not job:
         return jsonify({"ok": False, "error": "ジョブが見つかりません"}), 404
     return jsonify({"ok": True, "job": job})
+
+
+# ---------------------------------------------------------------- 海外ニュース RSS 管理タブ
+RSS_HTML = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>海外ニュースRSS管理（クラウド版）</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --text: #0f172a;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --run: #059669;
+    --test: #0f766e;
+    --danger: #dc2626;
+  }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 16px; }
+  .container { max-width: 1280px; margin: 0 auto; }
+  .header { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+  .header h1 { font-size: 20px; margin: 0; }
+  .header-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .nav-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .nav-tab { padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; text-decoration: none; background: #fff; color: #334155; border: 1px solid var(--border); }
+  .nav-tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .status-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .pill { font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 999px; background: #fff; border: 1px solid var(--border); color: #334155; }
+  .pill-ok { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+  .pill-warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }
+  .panel h2 { font-size: 15px; margin: 0 0 12px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: #475569; margin-bottom: 4px; }
+  input[type="text"], input[type="url"], textarea, select {
+    width: 100%; padding: 9px 11px; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 14px; background: #fff; font-family: inherit;
+  }
+  textarea { min-height: 68px; resize: vertical; }
+  .form-grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 10px; margin-bottom: 10px; }
+  .col-6 { grid-column: span 6; }
+  .col-4 { grid-column: span 4; }
+  .col-3 { grid-column: span 3; }
+  .col-2 { grid-column: span 2; }
+  .col-12 { grid-column: span 12; }
+  button, .btn {
+    border: none; border-radius: 7px; padding: 9px 13px; font-size: 13px; font-weight: 600; cursor: pointer;
+    background: var(--primary); color: #fff; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap;
+  }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  .btn-run { background: var(--run); }
+  .btn-test { background: var(--test); }
+  .btn-outline { background: #fff; color: #334155; border: 1px solid #cbd5e1; }
+  .btn-danger { background: var(--danger); padding: 6px 10px; font-size: 12px; }
+  .btn-sm { padding: 6px 9px; font-size: 12px; }
+  .status-box { margin-bottom: 14px; padding: 10px 12px; border-radius: 8px; font-size: 13px; display: none; white-space: pre-line; }
+  .status-ok { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
+  .status-err { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
+  .status-info { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; }
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table { width: 100%; border-collapse: collapse; min-width: 780px; font-size: 13px; }
+  th, td { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+  th { background: #f8fafc; color: #475569; font-weight: 600; font-size: 12px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .b-on { background: #dcfce7; color: #166534; }
+  .b-off { background: #f1f5f9; color: #64748b; }
+  .b-kw { background: #ede9fe; color: #5b21b6; }
+  .b-all { background: #fef3c7; color: #92400e; }
+  .b-next { background: #dbeafe; color: #1e40af; }
+  .b-err { background: #fee2e2; color: #b91c1c; }
+  .actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: nowrap; }
+  .muted { font-size: 12px; color: var(--muted); }
+  @media (max-width: 768px) {
+    body { padding: 10px; }
+    .panel { padding: 14px; }
+    .col-6, .col-4, .col-3, .col-2 { grid-column: span 12; }
+    .header h1 { font-size: 17px; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <h1>📰 海外ニュースRSS管理（クラウド版）</h1>
+    <div class="header-actions">
+      <button type="button" id="btn_rss_test" class="btn-test" onclick="rssAction('/api/rss/test_notify', 'btn_rss_test', 'テスト通知を送信中...')">📨 テスト通知送信</button>
+      <button type="button" id="btn_rss_run" class="btn-run" onclick="rssAction('/api/rss/run_now', 'btn_rss_run', 'RSS即時チェックを起動中...')">▶️ 今すぐRSSチェック</button>
+      {% if auth_enabled %}
+        <a href="{{ url_for('logout') }}" class="btn btn-outline btn-sm">ログアウト</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="nav-tabs">
+    <a href="{{ url_for('index') }}" class="nav-tab">🛒 ECサイト監視</a>
+    <a href="{{ url_for('rss_index') }}" class="nav-tab active">📰 海外ニュースRSS</a>
+  </div>
+
+  <div class="status-pills">
+    <span class="pill {{ 'pill-ok' if db_mode == 'postgres' else 'pill-warn' }}">
+      🗄️ DB: {{ 'Supabase PostgreSQL' if db_mode == 'postgres' else 'SQLite (ローカル)' }}
+    </span>
+    <span class="pill {{ 'pill-ok' if has_rss_webhook else 'pill-warn' }}">
+      🔔 Webhook: {{ '設定済み' if has_rss_webhook else '未設定（DISCORD_RSS_WEBHOOK_URL）' }}
+    </span>
+    <span class="pill {{ 'pill-ok' if has_actions else 'pill-warn' }}">
+      ⚙️ GitHub Actions: {{ '連携済み' if has_actions else '未設定（GITHUB_TOKEN/REPO）' }}
+    </span>
+    <span class="pill">📚 既読累計: {{ seen_total }}件</span>
+  </div>
+  <div id="rss_status" class="status-box"></div>
+
+  <div class="panel">
+    <h2>🔑 キーワードフィルタ設定（カンマ区切り・大文字小文字無視）</h2>
+    <form method="post" action="{{ url_for('rss_save_settings') }}">
+      <div class="form-grid">
+        <div class="col-6">
+          <label>通知対象キーワード (include_keywords)</label>
+          <textarea name="include_keywords" placeholder="Nike, Jordan, ASICS, New Balance, Supreme">{{ include_kws_str }}</textarea>
+        </div>
+        <div class="col-6">
+          <label>除外ノイズキーワード (exclude_keywords) ※GS等の3文字以下は単語境界で誤爆防止</label>
+          <textarea name="exclude_keywords" placeholder="WMNS, GS, Kids">{{ exclude_kws_str }}</textarea>
+        </div>
+      </div>
+      <button type="submit">💾 キーワードを保存</button>
+    </form>
+  </div>
+
+  <div class="panel">
+    <h2>📡 監視対象メディア ({{ feeds|length }}件)</h2>
+    <div class="table-wrap" style="margin-bottom:16px;">
+      <table>
+        <thead>
+          <tr>
+            <th>状態</th>
+            <th>メディア名 / URL</th>
+            <th>方式</th>
+            <th>通知モード</th>
+            <th>最終チェック (JST)</th>
+            <th style="text-align:right;">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for f in feeds %}
+          <tr>
+            <td>
+              {% if f.enabled %}<span class="badge b-on">ON</span>{% else %}<span class="badge b-off">OFF</span>{% endif %}
+            </td>
+            <td>
+              <div style="font-weight:600;">{{ f.name }}</div>
+              <a class="muted" href="{{ f.url }}" target="_blank" rel="noopener noreferrer">{{ f.url }}</a>
+              {% if f.last_error %}<div><span class="badge b-err" title="{{ f.last_error }}">エラー</span></div>{% endif %}
+            </td>
+            <td>
+              {% if f.source_type == 'houseofheat_next' %}
+                <span class="badge b-next">__NEXT_DATA__</span>
+              {% else %}
+                <span class="badge b-off">RSS</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if f.filter_mode == 'all' %}
+                <span class="badge b-all">全件通知</span>
+              {% else %}
+                <span class="badge b-kw">キーワード一致</span>
+              {% endif %}
+            </td>
+            <td>{{ f.last_checked_str }}</td>
+            <td>
+              <div class="actions">
+                <form method="post" action="{{ url_for('rss_toggle_feed', feed_id=f.id) }}" style="margin:0;">
+                  <button type="submit" class="btn-outline btn-sm">{{ 'OFFにする' if f.enabled else 'ONにする' }}</button>
+                </form>
+                <form method="post" action="{{ url_for('rss_toggle_mode', feed_id=f.id) }}" style="margin:0;">
+                  <button type="submit" class="btn-outline btn-sm">{{ 'KW一致へ' if f.filter_mode == 'all' else '全件へ' }}</button>
+                </form>
+                <form method="post" action="{{ url_for('rss_delete_feed', feed_id=f.id) }}" style="margin:0;" onsubmit="return confirm('「{{ f.name }}」を削除しますか？');">
+                  <button type="submit" class="btn-danger">削除</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <h2 style="margin-top:8px;">➕ RSSメディアを追加</h2>
+    <form method="post" action="{{ url_for('rss_add_feed') }}">
+      <div class="form-grid">
+        <div class="col-3"><input type="text" name="name" placeholder="メディア名" required></div>
+        <div class="col-5" style="grid-column: span 5;"><input type="url" name="url" placeholder="https://example.com/feed/" required></div>
+        <div class="col-2">
+          <select name="filter_mode">
+            <option value="keyword" selected>KW一致のみ</option>
+            <option value="all">全件通知</option>
+          </select>
+        </div>
+        <div class="col-2"><button type="submit" style="width:100%;">追加</button></div>
+      </div>
+    </form>
+  </div>
+
+  <div class="panel">
+    <h2>🕒 最近の取得・通知履歴（最新30件）</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>確認日時</th>
+            <th>メディア</th>
+            <th>タイトル（日本語訳 / 原文）</th>
+            <th>一致KW</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in recent %}
+          <tr>
+            <td class="muted" style="white-space:nowrap;">{{ a.seen_at }}</td>
+            <td style="white-space:nowrap; font-weight:600;">{{ a.feed_name }}</td>
+            <td>
+              <a href="{{ a.url }}" target="_blank" rel="noopener noreferrer" style="color:#0f172a; font-weight:600; text-decoration:none;">
+                {{ a.title_ja or a.title }}
+              </a>
+              {% if a.title_ja and a.title_ja != a.title %}
+                <div class="muted">{{ a.title }}</div>
+              {% endif %}
+            </td>
+            <td class="muted">{{ a.matched_keywords or '—' }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="4" class="muted">まだ履歴がありません。</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+function setRssStatus(kind, msg) {
+  const el = document.getElementById('rss_status');
+  el.style.display = 'block';
+  el.className = 'status-box ' + (kind === 'ok' ? 'status-ok' : kind === 'err' ? 'status-err' : 'status-info');
+  el.textContent = msg;
+}
+async function rssAction(endpoint, btnId, loadingMsg) {
+  const btn = document.getElementById(btnId);
+  btn.disabled = true;
+  setRssStatus('info', '⏳ ' + loadingMsg);
+  try {
+    const resp = await fetch(endpoint, {method: 'POST'});
+    const data = await resp.json();
+    if (data.ok) {
+      setRssStatus('ok', '✅ ' + (data.message || '完了しました'));
+    } else {
+      setRssStatus('err', '⚠️ ' + (data.error || '失敗しました'));
+    }
+  } catch (e) {
+    setRssStatus('err', '❌ 通信エラー: ' + e);
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>"""
+
+
+def _load_rss_default_config() -> dict:
+    from rss_monitor import monitor as rss_mon
+    return rss_mon.load_config()
+
+
+def _parse_kw_input(raw: str) -> list[str]:
+    seen = set()
+    out = []
+    for part in (raw or "").replace("\n", ",").split(","):
+        kw = part.strip()
+        if kw and kw.lower() not in seen:
+            seen.add(kw.lower())
+            out.append(kw)
+    return out
+
+
+@app.route("/rss")
+def rss_index():
+    from rss_monitor import monitor as rss_mon
+    with closing(db.connect_db(monitor.DB_FILE)) as conn:
+        db.prepare_db(conn)
+        try:
+            db.seed_rss_from_config(conn, _load_rss_default_config())
+        except Exception:
+            pass
+        feed_rows = conn.execute(
+            """
+            SELECT id, name, url, COALESCE(source_type, 'rss'), COALESCE(enabled, 1),
+                   COALESCE(filter_mode, 'keyword'), COALESCE(color, 3447003),
+                   COALESCE(last_checked, 0), COALESCE(last_error, '')
+            FROM rss_feeds
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        feeds = [
+            {
+                "id": r[0],
+                "name": r[1],
+                "url": r[2],
+                "source_type": r[3],
+                "enabled": bool(r[4]),
+                "filter_mode": r[5],
+                "color": r[6],
+                "last_checked_str": format_ts_jst(r[7]),
+                "last_error": r[8],
+            }
+            for r in feed_rows
+        ]
+        include_kws = db.get_rss_setting(conn, "include_keywords", []) or []
+        exclude_kws = db.get_rss_setting(conn, "exclude_keywords", []) or []
+        seen_total = conn.execute("SELECT COUNT(*) FROM rss_seen_articles").fetchone()[0]
+        recent_rows = conn.execute(
+            """
+            SELECT feed_name, title, COALESCE(title_ja, ''), url,
+                   COALESCE(matched_keywords, ''), COALESCE(seen_at, '')
+            FROM rss_seen_articles
+            ORDER BY seen_at DESC
+            LIMIT 30
+            """
+        ).fetchall()
+        recent = [
+            {
+                "feed_name": r[0],
+                "title": r[1],
+                "title_ja": r[2],
+                "url": r[3],
+                "matched_keywords": r[4],
+                "seen_at": r[5],
+            }
+            for r in recent_rows
+        ]
+
+    return render_template_string(
+        RSS_HTML,
+        feeds=feeds,
+        include_kws_str=", ".join(include_kws),
+        exclude_kws_str=", ".join(exclude_kws),
+        seen_total=int(seen_total or 0),
+        recent=recent,
+        db_mode="postgres" if db.is_postgres() else "sqlite",
+        has_rss_webhook=bool(rss_mon.get_webhook_url()),
+        has_actions=_has_github_actions(),
+        auth_enabled=bool(_get_admin_password()),
+    )
+
+
+@app.route("/rss/settings", methods=["POST"])
+def rss_save_settings():
+    include_kws = _parse_kw_input(request.form.get("include_keywords", ""))
+    exclude_kws = _parse_kw_input(request.form.get("exclude_keywords", ""))
+    with closing(db.connect_db(monitor.DB_FILE)) as conn:
+        db.prepare_db(conn)
+        db.set_rss_setting(conn, "include_keywords", include_kws)
+        db.set_rss_setting(conn, "exclude_keywords", exclude_kws)
+    return redirect(url_for("rss_index"))
+
+
+@app.route("/rss/feed/add", methods=["POST"])
+def rss_add_feed():
+    name = (request.form.get("name") or "").strip()
+    url = (request.form.get("url") or "").strip()
+    filter_mode = (request.form.get("filter_mode") or "keyword").strip()
+    if name and url.startswith(("http://", "https://")):
+        with closing(db.connect_db(monitor.DB_FILE)) as conn:
+            db.prepare_db(conn)
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO rss_feeds (name, url, source_type, enabled, filter_mode, color, last_checked, last_error)
+                    VALUES (?, ?, 'rss', 1, ?, 3447003, 0, '')
+                    """,
+                    (name, url, filter_mode if filter_mode in ("keyword", "all") else "keyword"),
+                )
+                conn.commit()
+            except db.DBIntegrityError:
+                conn.rollback()
+    return redirect(url_for("rss_index"))
+
+
+@app.route("/rss/feed/<int:feed_id>/toggle", methods=["POST"])
+def rss_toggle_feed(feed_id: int):
+    with closing(db.connect_db(monitor.DB_FILE)) as conn:
+        db.prepare_db(conn)
+        row = conn.execute("SELECT COALESCE(enabled, 1) FROM rss_feeds WHERE id = ?", (feed_id,)).fetchone()
+        if row is not None:
+            new_val = 0 if int(row[0]) else 1
+            conn.execute("UPDATE rss_feeds SET enabled = ? WHERE id = ?", (new_val, feed_id))
+            conn.commit()
+    return redirect(url_for("rss_index"))
+
+
+@app.route("/rss/feed/<int:feed_id>/mode", methods=["POST"])
+def rss_toggle_mode(feed_id: int):
+    with closing(db.connect_db(monitor.DB_FILE)) as conn:
+        db.prepare_db(conn)
+        row = conn.execute("SELECT COALESCE(filter_mode, 'keyword') FROM rss_feeds WHERE id = ?", (feed_id,)).fetchone()
+        if row is not None:
+            new_mode = "keyword" if row[0] == "all" else "all"
+            conn.execute("UPDATE rss_feeds SET filter_mode = ? WHERE id = ?", (new_mode, feed_id))
+            conn.commit()
+    return redirect(url_for("rss_index"))
+
+
+@app.route("/rss/feed/<int:feed_id>/delete", methods=["POST"])
+def rss_delete_feed(feed_id: int):
+    with closing(db.connect_db(monitor.DB_FILE)) as conn:
+        db.prepare_db(conn)
+        conn.execute("DELETE FROM rss_feeds WHERE id = ?", (feed_id,))
+        conn.commit()
+    return redirect(url_for("rss_index"))
+
+
+@app.route("/api/rss/run_now", methods=["POST"])
+def api_rss_run_now():
+    if not _has_github_actions():
+        return jsonify({
+            "ok": False,
+            "error": "GITHUB_TOKEN と GITHUB_REPO をVercelの環境変数に設定すると手動実行できます。",
+        }), 400
+    ok, err = _dispatch_github_workflow("rss-news.yml", {"mode": "once"})
+    if not ok:
+        return jsonify({"ok": False, "error": err}), 502
+    return jsonify({
+        "ok": True,
+        "message": "GitHub Actions で RSS ニュースチェックを開始しました（約30秒で完了します）。",
+    })
+
+
+@app.route("/api/rss/test_notify", methods=["POST"])
+def api_rss_test_notify():
+    from rss_monitor import monitor as rss_mon
+    webhook_url = rss_mon.get_webhook_url()
+    if not webhook_url:
+        return jsonify({
+            "ok": False,
+            "error": "DISCORD_RSS_WEBHOOK_URL が未設定です（Vercel の Environment Variables に追加してください）。",
+        }), 400
+    try:
+        rc = rss_mon.run_test_notification()
+        if rc == 0:
+            return jsonify({"ok": True, "message": "Discord へテスト通知を1件送信しました。"})
+        return jsonify({"ok": False, "error": "テスト通知の送信に失敗しました。"}), 502
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 if __name__ == "__main__":

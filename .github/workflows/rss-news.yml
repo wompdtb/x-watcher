@@ -1,0 +1,75 @@
+name: RSS Fashion & Sneaker News Monitor
+
+on:
+  schedule:
+    # 10分おきに海外7メディアをチェック（Playwright不要・超軽量）
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '実行モード (once=通常チェック / init=初回既読登録 / test=最新1件テスト送信)'
+        required: false
+        default: 'once'
+        type: choice
+        options:
+          - once
+          - init
+          - test
+
+concurrency:
+  group: x-watcher-rss-news
+  cancel-in-progress: false
+
+jobs:
+  rss-news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install lightweight dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # DATABASE_URL 未設定の単体運用時に SQLite 既読DBをキャッシュ維持する
+      - name: Restore SQLite seen DB cache (fallback when DATABASE_URL is empty)
+        if: ${{ env.HAS_DB == 'false' }}
+        env:
+          HAS_DB: ${{ secrets.DATABASE_URL != '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: rss_monitor/rss_seen.db
+          key: rss-seen-${{ github.run_id }}
+          restore-keys: |
+            rss-seen-
+
+      - name: Run RSS news monitor
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DISCORD_RSS_WEBHOOK_URL: ${{ secrets.DISCORD_RSS_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          MODE="${{ inputs.mode }}"
+          if [ -z "$MODE" ]; then
+            MODE="once"
+          fi
+          python rss_monitor/monitor.py "--${MODE}"
+
+      - name: Save SQLite seen DB cache (fallback when DATABASE_URL is empty)
+        if: ${{ always() && env.HAS_DB == 'false' }}
+        env:
+          HAS_DB: ${{ secrets.DATABASE_URL != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: rss_monitor/rss_seen.db
+          key: rss-seen-${{ github.run_id }}

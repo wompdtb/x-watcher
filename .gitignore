@@ -1,6 +1,9 @@
 # 秘密情報・ローカルDB・ブラウザプロファイル（絶対にGitへ上げない）
 monitor_sites.db
 monitor_sites.db-*
+rss_monitor/*.db
+rss_monitor/*.db-*
+rss_monitor/.env
 x_browser_profile/
 backup/
 その他/

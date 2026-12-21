@@ -1,0 +1,82 @@
+{
+  "check_interval_minutes": 10,
+  "discord_delay_sec": 1.5,
+  "include_keywords": [
+    "Nike",
+    "Jordan",
+    "ASICS",
+    "New Balance",
+    "Supreme",
+    "WTAPS",
+    "sacai",
+    "UNDERCOVER",
+    "Palace",
+    "Salomon",
+    "Collab",
+    "Collaboration",
+    "Release Date"
+  ],
+  "exclude_keywords": [
+    "WMNS",
+    "GS",
+    "Kids"
+  ],
+  "feeds": [
+    {
+      "name": "Hypebeast (Footwear)",
+      "url": "https://hypebeast.com/footwear/feed",
+      "source_type": "rss",
+      "enabled": true,
+      "filter_mode": "keyword",
+      "color": 2303786
+    },
+    {
+      "name": "Hypebeast (All)",
+      "url": "https://hypebeast.com/feed/",
+      "source_type": "rss",
+      "enabled": true,
+      "filter_mode": "keyword",
+      "color": 5263440
+    },
+    {
+      "name": "Sneaker News",
+      "url": "https://sneakernews.com/feed/",
+      "source_type": "rss",
+      "enabled": true,
+      "filter_mode": "keyword",
+      "color": 15158332
+    },
+    {
+      "name": "Highsnobiety",
+      "url": "https://www.highsnobiety.com/feed/",
+      "source_type": "rss",
+      "enabled": true,
+      "filter_mode": "keyword",
+      "color": 3447003
+    },
+    {
+      "name": "Sneaker Bar Detroit",
+      "url": "https://sneakerbardetroit.com/feed/",
+      "source_type": "rss",
+      "enabled": true,
+      "filter_mode": "keyword",
+      "color": 15105570
+    },
+    {
+      "name": "Nice Kicks",
+      "url": "https://www.nicekicks.com/feed/",
+      "source_type": "rss",
+      "enabled": true,
+      "filter_mode": "keyword",
+      "color": 10181046
+    },
+    {
+      "name": "House of Heat",
+      "url": "https://houseofheat.co/",
+      "source_type": "houseofheat_next",
+      "enabled": true,
+      "filter_mode": "keyword",
+      "color": 15844367
+    }
+  ]
+}

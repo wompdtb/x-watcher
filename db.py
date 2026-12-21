@@ -350,6 +350,47 @@ def prepare_db(conn: DBConnection) -> bool:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_seen_items_site_id ON seen_items (site_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_web_jobs_status_created ON web_jobs (status, created_at)")
 
+    # --- 海外ファッション・スニーカー RSS ニュース監視用テーブル ---
+    cur.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS rss_feeds (
+            id {id_def},
+            name TEXT NOT NULL,
+            url TEXT UNIQUE NOT NULL,
+            source_type TEXT DEFAULT 'rss',
+            enabled INTEGER DEFAULT 1,
+            filter_mode TEXT DEFAULT 'keyword',
+            color INTEGER DEFAULT 3447003,
+            last_checked {float_type} DEFAULT 0,
+            last_error TEXT DEFAULT ''
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rss_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT DEFAULT ''
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rss_seen_articles (
+            article_key TEXT PRIMARY KEY,
+            feed_name TEXT DEFAULT '',
+            title TEXT DEFAULT '',
+            title_ja TEXT DEFAULT '',
+            url TEXT DEFAULT '',
+            image_url TEXT DEFAULT '',
+            matched_keywords TEXT DEFAULT '',
+            published_at TEXT DEFAULT '',
+            seen_at TEXT DEFAULT ''
+        )
+        """
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_rss_seen_seen_at ON rss_seen_articles (seen_at)")
+
     conn.commit()
     return True
 
@@ -427,3 +468,84 @@ def update_web_job(
         (status, result_json, now_ts, job_id),
     )
     conn.commit()
+
+
+# ---------------------------------------------------------------- RSS ニュース監視用ヘルパー
+def get_rss_setting(conn: DBConnection, key: str, default: Any = None) -> Any:
+    row = conn.execute("SELECT value FROM rss_settings WHERE key = ?", (key,)).fetchone()
+    if not row or row[0] is None or row[0] == "":
+        return default
+    try:
+        return json.loads(row[0])
+    except (TypeError, ValueError):
+        return row[0]
+
+
+def set_rss_setting(conn: DBConnection, key: str, value: Any) -> None:
+    encoded = json.dumps(value, ensure_ascii=False)
+    cur = conn.cursor()
+    if conn.is_postgres:
+        cur.execute(
+            """
+            INSERT INTO rss_settings (key, value)
+            VALUES (?, ?)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """,
+            (key, encoded),
+        )
+    else:
+        cur.execute(
+            """
+            INSERT INTO rss_settings (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, encoded),
+        )
+    conn.commit()
+
+
+def seed_rss_from_config(conn: DBConnection, config: dict[str, Any]) -> bool:
+    """rss_feeds が空の場合のみ config.json の初期設定を DB へ投入する。"""
+    seeded = False
+    feed_cnt = conn.execute("SELECT COUNT(*) FROM rss_feeds").fetchone()[0]
+    if int(feed_cnt or 0) == 0:
+        for feed in config.get("feeds") or []:
+            url = (feed.get("url") or "").strip()
+            name = (feed.get("name") or "").strip()
+            if not url or not name:
+                continue
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO rss_feeds
+                (name, url, source_type, enabled, filter_mode, color, last_checked, last_error)
+                VALUES (?, ?, ?, ?, ?, ?, 0, '')
+                """,
+                (
+                    name,
+                    url,
+                    (feed.get("source_type") or "rss").strip(),
+                    1 if feed.get("enabled", True) else 0,
+                    (feed.get("filter_mode") or "keyword").strip(),
+                    int(feed.get("color", 3447003)),
+                ),
+            )
+        conn.commit()
+        seeded = True
+
+    settings_cnt = conn.execute("SELECT COUNT(*) FROM rss_settings").fetchone()[0]
+    if int(settings_cnt or 0) == 0:
+        set_rss_setting(conn, "include_keywords", config.get("include_keywords") or [])
+        set_rss_setting(conn, "exclude_keywords", config.get("exclude_keywords") or [])
+        set_rss_setting(
+            conn,
+            "check_interval_minutes",
+            int(config.get("check_interval_minutes", 10)),
+        )
+        set_rss_setting(
+            conn,
+            "discord_delay_sec",
+            float(config.get("discord_delay_sec", 1.5)),
+        )
+        seeded = True
+    return seeded
