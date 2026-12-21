@@ -70,6 +70,23 @@ HTTP_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9,ja;q=0.7",
 }
 
+RSS_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+RSS_READER_HEADERS = {
+    "User-Agent": "Feedly/1.0 (+http://www.feedly.com/fetcher.html)",
+    "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+HYPEBEAST_FOOTWEAR_CAT_ID = 1413
+
 TRACKING_QUERY_PREFIXES = ("utm_",)
 TRACKING_QUERY_EXACT = {
     "fbclid", "gclid", "yclid", "msclkid", "ref", "source", "mc_cid", "mc_eid",
@@ -256,13 +273,22 @@ def extract_og_image(article_url: str, timeout_sec: int = 10) -> str:
     return ""
 
 
-def fetch_rss_articles(url: str, timeout_sec: int = 15) -> list[dict[str, Any]]:
-    res = requests.get(url, headers=HTTP_HEADERS, timeout=timeout_sec)
-    res.raise_for_status()
-    parsed = feedparser.parse(res.content)
+def _parse_feed_entries(
+    content: bytes,
+    feed_url: str,
+    strip_source_suffix: str = "",
+    max_items: int | None = None,
+) -> list[dict[str, Any]]:
+    parsed = feedparser.parse(content)
+    entries = parsed.entries or []
+    if max_items is not None:
+        entries = entries[:max_items]
     articles: list[dict[str, Any]] = []
-    for entry in parsed.entries or []:
+    suffix_low = strip_source_suffix.lower()
+    for entry in entries:
         title = _clean_text(str(entry.get("title") or ""))
+        if strip_source_suffix and title.lower().endswith(suffix_low):
+            title = title[: -len(strip_source_suffix)].strip()
         link = str(entry.get("link") or "").strip()
         guid = str(entry.get("id") or entry.get("guid") or "").strip()
         if not title or (not link and not guid):
@@ -273,7 +299,7 @@ def fetch_rss_articles(url: str, timeout_sec: int = 15) -> list[dict[str, Any]]:
             if term:
                 tags.append(_clean_text(str(term)))
         dt = _parse_entry_datetime(entry)
-        img = _extract_image_from_entry(entry, base_url=link or url)
+        img = _extract_image_from_entry(entry, base_url=link or feed_url)
         articles.append(
             {
                 "article_key": make_article_key(link, guid),
@@ -287,6 +313,150 @@ def fetch_rss_articles(url: str, timeout_sec: int = 15) -> list[dict[str, Any]]:
             }
         )
     return articles
+
+
+def _fetch_hypebeast_wp_json(feed_url: str, timeout_sec: int = 15) -> list[dict[str, Any]]:
+    is_footwear = "/footwear" in (feed_url or "").lower()
+    if is_footwear:
+        api_url = (
+            f"https://hypebeast.com/wp-json/wp/v2/posts"
+            f"?per_page=20&categories={HYPEBEAST_FOOTWEAR_CAT_ID}&_embed=wp:featuredmedia"
+        )
+    else:
+        api_url = "https://hypebeast.com/wp-json/wp/v2/posts?per_page=20&_embed=wp:featuredmedia"
+
+    res = requests.get(
+        api_url,
+        headers={
+            "User-Agent": RSS_HEADERS["User-Agent"],
+            "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+        timeout=timeout_sec,
+    )
+    res.raise_for_status()
+    posts = res.json()
+    if not isinstance(posts, list):
+        raise ValueError("Hypebeast WP-JSON レスポンスが配列ではありません")
+
+    articles: list[dict[str, Any]] = []
+    for p in posts:
+        if not isinstance(p, dict):
+            continue
+        title_raw = (p.get("title") or {}).get("rendered") if isinstance(p.get("title"), dict) else ""
+        title = _clean_text(BeautifulSoup(str(title_raw or ""), "html.parser").get_text())
+        link = str(p.get("link") or "").strip()
+        guid = str(p.get("id") or "")
+        if not title or not link:
+            continue
+
+        img_url = ""
+        embedded = p.get("_embedded") if isinstance(p.get("_embedded"), dict) else {}
+        media_list = embedded.get("wp:featuredmedia") if isinstance(embedded.get("wp:featuredmedia"), list) else []
+        if media_list and isinstance(media_list[0], dict):
+            cand = str(media_list[0].get("source_url") or "").strip()
+            if cand.startswith(("http://", "https://")):
+                img_url = cand
+        if not img_url:
+            content_html = (p.get("content") or {}).get("rendered") if isinstance(p.get("content"), dict) else ""
+            if content_html and "<img" in str(content_html).lower():
+                soup = BeautifulSoup(str(content_html), "html.parser")
+                img_el = soup.find("img")
+                if img_el:
+                    raw_src = (img_el.get("src") or img_el.get("data-src") or "").strip()
+                    if raw_src.startswith(("http://", "https://")):
+                        img_url = raw_src
+
+        raw_date = str(p.get("date_gmt") or p.get("date") or "").strip()
+        dt = _parse_iso_datetime(raw_date)
+        tags = ["Footwear"] if is_footwear else []
+        articles.append(
+            {
+                "article_key": make_article_key(link, guid),
+                "title": title,
+                "url": link,
+                "guid": guid,
+                "image_url": img_url,
+                "tags": tags,
+                "published_dt": dt,
+                "published_at": _format_jst(dt),
+            }
+        )
+    return articles
+
+
+def _fetch_hypebeast_google_news_rss(feed_url: str, timeout_sec: int = 15) -> list[dict[str, Any]]:
+    is_footwear = "/footwear" in (feed_url or "").lower()
+    if is_footwear:
+        gn_url = (
+            "https://news.google.com/rss/search?"
+            "q=site:hypebeast.com+footwear+OR+sneaker+OR+nike+OR+jordan+when:2d&hl=en-US&gl=US&ceid=US:en"
+        )
+    else:
+        gn_url = (
+            "https://news.google.com/rss/search?"
+            "q=site:hypebeast.com+when:2d&hl=en-US&gl=US&ceid=US:en"
+        )
+
+    res = requests.get(gn_url, headers=RSS_HEADERS, timeout=timeout_sec)
+    res.raise_for_status()
+    return _parse_feed_entries(
+        res.content,
+        gn_url,
+        strip_source_suffix=" - Hypebeast",
+        max_items=25,
+    )
+
+
+def fetch_rss_articles(url: str, timeout_sec: int = 15) -> list[dict[str, Any]]:
+    is_hypebeast = "hypebeast.com" in (urlparse(url).netloc or "").lower()
+    last_exc: Exception | None = None
+
+    # Stage 1: 通常RSS（text/htmlを含めないAcceptでWAFチャレンジを回避）
+    # Stage 2: RSSリーダーUA（Feedly）で再試行
+    for stage_label, hdrs in (("direct_rss", RSS_HEADERS), ("feedly_ua", RSS_READER_HEADERS)):
+        try:
+            res = requests.get(url, headers=hdrs, timeout=timeout_sec)
+            res.raise_for_status()
+            articles = _parse_feed_entries(res.content, url)
+            if articles:
+                if stage_label != "direct_rss":
+                    print(f"  [フォールバック: Feedly UA] {len(articles)}件取得")
+                return articles
+            ct = (res.headers.get("content-type") or "").split(";")[0]
+            print(
+                f"  [RSS診断] stage={stage_label} status={res.status_code} "
+                f"ct={ct} bytes={len(res.content)} entries=0"
+            )
+        except Exception as exc:
+            last_exc = exc
+            print(f"  [RSS診断] stage={stage_label} error={exc}")
+
+    # Stage 3 & 4: Hypebeast 向けフォールバック（WP-JSON → Google News RSS）
+    if is_hypebeast:
+        try:
+            articles = _fetch_hypebeast_wp_json(url, timeout_sec=timeout_sec)
+            if articles:
+                print(f"  [フォールバック: WP-JSON] {len(articles)}件取得")
+                return articles
+            print("  [RSS診断] stage=wp_json entries=0")
+        except Exception as exc:
+            last_exc = exc
+            print(f"  [RSS診断] stage=wp_json error={exc}")
+
+        try:
+            articles = _fetch_hypebeast_google_news_rss(url, timeout_sec=timeout_sec)
+            if articles:
+                print(f"  [フォールバック: Google News RSS] {len(articles)}件取得")
+                return articles
+            print("  [RSS診断] stage=google_news entries=0")
+        except Exception as exc:
+            last_exc = exc
+            print(f"  [RSS診断] stage=google_news error={exc}")
+
+    if last_exc is not None:
+        raise last_exc
+    return []
 
 
 def fetch_houseofheat_articles(url: str = "https://houseofheat.co/", timeout_sec: int = 15) -> list[dict[str, Any]]:
