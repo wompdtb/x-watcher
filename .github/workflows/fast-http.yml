@@ -1,0 +1,45 @@
+name: Monitor Sites (Fast HTTP Only)
+
+on:
+  schedule:
+    # Playwright不要の高速HTTP監視（Shopify JSON / ACRONYM直接）のみ5分おき実行
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: x-watcher-fast-http
+  cancel-in-progress: false
+
+jobs:
+  fast-http:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install lightweight dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run fast HTTP monitor
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_PRIORITY_WEBHOOK_URL: ${{ secrets.DISCORD_PRIORITY_WEBHOOK_URL }}
+          DISCORD_PRIORITY_MENTION: ${{ secrets.DISCORD_PRIORITY_MENTION }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          FILTER_KEYWORDS: ${{ secrets.FILTER_KEYWORDS }}
+          PRIORITY_KEYWORDS: ${{ secrets.PRIORITY_KEYWORDS }}
+          EXCLUDE_KEYWORDS: ${{ secrets.EXCLUDE_KEYWORDS }}
+        run: python monitor.py --due --http-only

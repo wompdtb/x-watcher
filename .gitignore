@@ -1,0 +1,18 @@
+# 秘密情報・ローカルDB・ブラウザプロファイル（絶対にGitへ上げない）
+monitor_sites.db
+monitor_sites.db-*
+x_browser_profile/
+backup/
+その他/
+latest_digest.json
+.env
+.env.*
+!.env.example
+
+# Python / ツール生成物
+__pycache__/
+*.py[cod]
+*.log
+*.png
+.vercel/
+.pytest_cache/
