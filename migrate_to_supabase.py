@@ -54,6 +54,7 @@ SEEN_COLUMNS = [
     "first_seen",
     "in_stock",
     "price",
+    "price_currency",
     "available_variants",
     "image_url",
     "last_seen",
@@ -114,6 +115,7 @@ def _normalize_seen_row(row: tuple) -> tuple:
     vals = list(row)
     defaults = {
         "in_stock": -1,
+        "price_currency": "",
         "available_variants": "",
         "image_url": "",
         "last_seen": "",

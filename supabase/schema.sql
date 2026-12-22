@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS public.seen_items (
     first_seen TEXT,
     in_stock INTEGER DEFAULT -1,
     price DOUBLE PRECISION,
+    price_currency TEXT DEFAULT '',
     available_variants TEXT DEFAULT '',
     image_url TEXT DEFAULT '',
     last_seen TEXT DEFAULT '',

@@ -76,6 +76,7 @@ DAILY_REPAIR_RETRY_SEC = int(
 )  # 失敗継続サイトを1日1回自動修復再試行(秒)
 MAX_LINES_PER_SECTION = 15  # 1通知の個別Embed上限（超過分はサマリーEmbedへ）
 PRICE_DROP_MIN_RATIO = 0.05 # 値下げ通知の最小下落率（5%）
+PRICE_DROP_MAX_RATIO = 0.90 # 90%以上の瞬間下落は通貨切替・異常値とみなして除外
 SHOPIFY_MAX_WORKERS = 6     # Shopify並列取得数
 
 USER_AGENT = (
@@ -321,6 +322,46 @@ def extract_price(text: str) -> tuple[float | None, str]:
             return val, (f"{int(val):,} EUR" if val.is_integer() else f"{val:,.2f} EUR")
         return val, (f"${val:,.2f}" if (dec_part and not val.is_integer()) else f"${int(val):,}")
     return None, ""
+
+
+def detect_price_currency(price_text: str) -> str:
+    """価格表示文字列から通貨コード（JPY / GBP / EUR / USD / ''）を判定する"""
+    if not price_text:
+        return ""
+    up = price_text.upper()
+    if "¥" in price_text or "￥" in price_text or "JPY" in up or "円" in price_text:
+        return "JPY"
+    if "£" in price_text or "GBP" in up:
+        return "GBP"
+    if "€" in price_text or "EUR" in up:
+        return "EUR"
+    if "$" in price_text or "USD" in up:
+        return "USD"
+    return ""
+
+
+def is_valid_price_drop(
+    old_price: float | None,
+    new_price: float | None,
+    old_currency: str = "",
+    new_currency: str = "",
+) -> tuple[bool, str]:
+    """
+    有効な値下げ通知対象かを判定する -> (is_valid, skip_reason)
+    skip_reason: '' | 'currency_mismatch' | 'extreme_drop'
+    """
+    if old_price is None or new_price is None or old_price <= 0 or new_price <= 0:
+        return False, ""
+    old_cur = (old_currency or "").strip().upper()
+    new_cur = (new_currency or "").strip().upper()
+    if old_cur and new_cur and old_cur != new_cur:
+        return False, "currency_mismatch"
+    drop_ratio = (old_price - new_price) / old_price
+    if drop_ratio < PRICE_DROP_MIN_RATIO:
+        return False, ""
+    if drop_ratio >= PRICE_DROP_MAX_RATIO:
+        return False, "extreme_drop"
+    return True, ""
 
 
 def format_price_value(val: float | None, raw_str: str = "") -> str:
@@ -837,14 +878,14 @@ def migrate_last_value_to_seen(conn: sqlite3.Connection, site_id: int, last_valu
 
     now_str = datetime.now().isoformat(timespec="seconds")
     rows = [
-        (site_id, normalize_item_url(k), str(v)[:200], now_str, -1, None, "", "", now_str)
+        (site_id, normalize_item_url(k), str(v)[:200], now_str, -1, None, "", "", "", now_str)
         for k, v in old.items()
     ]
     cur.executemany(
         """
         INSERT OR IGNORE INTO seen_items
-        (site_id, item_key, title, first_seen, in_stock, price, available_variants, image_url, last_seen)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (site_id, item_key, title, first_seen, in_stock, price, price_currency, available_variants, image_url, last_seen)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         rows,
     )
@@ -1569,6 +1610,7 @@ def _rebaseline_seen_after_repair(
             now_str,
             it.get("in_stock", -1),
             it.get("price"),
+            detect_price_currency(it.get("price_text") or ""),
             avail_json,
             it.get("image_url") or "",
             now_str,
@@ -1576,8 +1618,8 @@ def _rebaseline_seen_after_repair(
     cur.executemany(
         """
         INSERT OR IGNORE INTO seen_items
-        (site_id, item_key, title, first_seen, in_stock, price, available_variants, image_url, last_seen)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (site_id, item_key, title, first_seen, in_stock, price, price_currency, available_variants, image_url, last_seen)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         rows,
     )
@@ -1793,18 +1835,19 @@ def _process_site_result(
         existing_rows = cur.execute(
             """
             SELECT item_key, COALESCE(in_stock, -1), price, COALESCE(available_variants, ''),
-                   COALESCE(title, ''), COALESCE(image_url, '')
+                   COALESCE(title, ''), COALESCE(image_url, ''), COALESCE(price_currency, '')
             FROM seen_items WHERE site_id = ?
             """,
             (site_id,),
         ).fetchall()
 
         existing_map: dict[str, dict] = {}
-        for raw_key, old_stock, old_price, old_vars_raw, old_title, old_img in existing_rows:
+        for raw_key, old_stock, old_price, old_vars_raw, old_title, old_img, old_currency in existing_rows:
             info = {
                 "raw_key": raw_key,
                 "in_stock": old_stock,
                 "price": old_price,
+                "price_currency": (old_currency or "").strip().upper(),
                 "available_variants_raw": old_vars_raw or "",
                 "title": old_title or "",
                 "image_url": old_img or "",
@@ -1818,14 +1861,15 @@ def _process_site_result(
                 avail_json = json.dumps(it.get("available_variants") or [], ensure_ascii=False) if it.get("variants_tracked") else ""
                 insert_rows.append((
                     site_id, k, (it.get("title") or "")[:200], now_str,
-                    it.get("in_stock", -1), it.get("price"), avail_json,
-                    it.get("image_url") or "", now_str,
+                    it.get("in_stock", -1), it.get("price"),
+                    detect_price_currency(it.get("price_text") or ""),
+                    avail_json, it.get("image_url") or "", now_str,
                 ))
             cur.executemany(
                 """
                 INSERT OR IGNORE INTO seen_items
-                (site_id, item_key, title, first_seen, in_stock, price, available_variants, image_url, last_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (site_id, item_key, title, first_seen, in_stock, price, price_currency, available_variants, image_url, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 insert_rows,
             )
@@ -1846,18 +1890,20 @@ def _process_site_result(
 
             new_insert_rows = []
             update_rows = []
+            skipped_currency_drops = 0
 
             for k, it in new_items.items():
                 avail_list = it.get("available_variants") or []
                 avail_json = json.dumps(avail_list, ensure_ascii=False) if it.get("variants_tracked") else ""
                 new_stock = it.get("in_stock", -1)
                 new_price = it.get("price")
+                new_currency = detect_price_currency(it.get("price_text") or "")
                 old_info = existing_map.get(k)
 
                 if old_info is None:
                     new_insert_rows.append((
                         site_id, k, (it.get("title") or "")[:200], now_str,
-                        new_stock, new_price, avail_json, it.get("image_url") or "", now_str,
+                        new_stock, new_price, new_currency, avail_json, it.get("image_url") or "", now_str,
                     ))
                     if notify_sold_out_new == 0 and new_stock == 0:
                         continue
@@ -1873,6 +1919,7 @@ def _process_site_result(
                 else:
                     old_stock = old_info["in_stock"]
                     old_price = old_info["price"]
+                    old_currency = old_info.get("price_currency", "")
                     old_vars_raw = old_info["available_variants_raw"]
 
                     if old_stock != -1 and notify_restock:
@@ -1898,43 +1945,46 @@ def _process_site_result(
                                     "matched_priority": matched_prio,
                                 })
 
-                        if (
-                            new_stock != 0
-                            and old_price is not None
-                            and new_price is not None
-                            and old_price > 0
-                            and (old_price - new_price) / old_price >= PRICE_DROP_MIN_RATIO
-                        ):
-                            drop_pct = (old_price - new_price) / old_price * 100
-                            price_ref = it.get("price_text") or ""
-                            drop_detail = (
-                                f"{format_price_value(old_price, price_ref)} ➡️ "
-                                f"{format_price_value(new_price, price_ref)} (-{drop_pct:.1f}%)"
+                        if new_stock != 0:
+                            valid_drop, skip_reason = is_valid_price_drop(
+                                old_price, new_price, old_currency, new_currency
                             )
-                            allowed, matched_prio = evaluate_item_keywords(it, filter_kws, priority_kws, exclude_kws)
-                            if allowed:
-                                target_bucket = priority_events if matched_prio else normal_events
-                                target_bucket["price_drop"].append({
-                                    "item": it,
-                                    "detail": drop_detail,
-                                    "matched_priority": matched_prio,
-                                })
+                            if skip_reason in ("currency_mismatch", "extreme_drop"):
+                                skipped_currency_drops += 1
+                            elif valid_drop:
+                                drop_pct = (old_price - new_price) / old_price * 100
+                                price_ref = it.get("price_text") or ""
+                                drop_detail = (
+                                    f"{format_price_value(old_price, price_ref)} ➡️ "
+                                    f"{format_price_value(new_price, price_ref)} (-{drop_pct:.1f}%)"
+                                )
+                                allowed, matched_prio = evaluate_item_keywords(it, filter_kws, priority_kws, exclude_kws)
+                                if allowed:
+                                    target_bucket = priority_events if matched_prio else normal_events
+                                    target_bucket["price_drop"].append({
+                                        "item": it,
+                                        "detail": drop_detail,
+                                        "matched_priority": matched_prio,
+                                    })
 
                     if it.get("unlisted"):
                         effective_title = old_info["title"] or it.get("title") or ""
                         effective_price = new_price if new_price is not None else old_info["price"]
+                        effective_currency = new_currency or old_currency
                         effective_image = it.get("image_url") or old_info["image_url"] or ""
                         it["title"] = effective_title
                         it["image_url"] = effective_image
                     else:
                         effective_title = (it.get("title") or "")[:200]
                         effective_price = new_price
+                        effective_currency = new_currency
                         effective_image = it.get("image_url") or ""
 
                     update_rows.append((
                         effective_title[:200],
                         new_stock,
                         effective_price,
+                        effective_currency,
                         avail_json,
                         effective_image,
                         now_str,
@@ -1946,8 +1996,8 @@ def _process_site_result(
                 cur.executemany(
                     """
                     INSERT OR IGNORE INTO seen_items
-                    (site_id, item_key, title, first_seen, in_stock, price, available_variants, image_url, last_seen)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (site_id, item_key, title, first_seen, in_stock, price, price_currency, available_variants, image_url, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     new_insert_rows,
                 )
@@ -1955,10 +2005,16 @@ def _process_site_result(
                 cur.executemany(
                     """
                     UPDATE seen_items
-                    SET title = ?, in_stock = ?, price = ?, available_variants = ?, image_url = ?, last_seen = ?
+                    SET title = ?, in_stock = ?, price = ?, price_currency = ?, available_variants = ?, image_url = ?, last_seen = ?
                     WHERE site_id = ? AND item_key = ?
                     """,
                     update_rows,
+                )
+
+            if skipped_currency_drops > 0:
+                print(
+                    f"  -> [{name}] 通貨表記切替/異常下落のため値下げ通知をスキップ "
+                    f"({skipped_currency_drops}件)"
                 )
 
             prio_embeds = []

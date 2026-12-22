@@ -319,6 +319,7 @@ def prepare_db(conn: DBConnection) -> bool:
             first_seen TEXT,
             in_stock INTEGER DEFAULT -1,
             price {float_type},
+            price_currency TEXT DEFAULT '',
             available_variants TEXT DEFAULT '',
             image_url TEXT DEFAULT '',
             last_seen TEXT DEFAULT '',
@@ -330,6 +331,7 @@ def prepare_db(conn: DBConnection) -> bool:
     seen_migrations = {
         "in_stock": "INTEGER DEFAULT -1",
         "price": float_type,
+        "price_currency": "TEXT DEFAULT ''",
         "available_variants": "TEXT DEFAULT ''",
         "image_url": "TEXT DEFAULT ''",
         "last_seen": "TEXT DEFAULT ''",
