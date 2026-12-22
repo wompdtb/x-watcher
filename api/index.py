@@ -60,6 +60,7 @@ def _is_api_route(path: str) -> bool:
         path in (
             "/api/health",
             "/api/run_now",
+            "/api/auto_repair",
             "/api/detect_selector",
             "/api/test_selector",
             "/api/rss/run_now",
@@ -310,6 +311,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .b-kw { background: #ede9fe; color: #5b21b6; }
   .b-wh { background: #cffafe; color: #155e75; }
   .b-fail { background: #fee2e2; color: #b91c1c; }
+  .b-paused { background: #e2e8f0; color: #475569; }
+  .err-reason { font-size: 11px; color: #b91c1c; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 3px; }
   .b-ok { background: #dcfce7; color: #166534; }
   .nav-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
   .nav-tab { padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; text-decoration: none; background: #fff; color: #334155; border: 1px solid var(--border); }
@@ -328,6 +331,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="header">
     <h1>🔍 監視サイト管理（クラウド版）</h1>
     <div class="header-actions">
+      <button type="button" id="btn_auto_repair" class="btn-ai" onclick="runAutoRepair()">🔧 自動修復を実行</button>
       <button type="button" id="btn_run_now" class="btn-run" onclick="runMonitorNow()">▶️ 今すぐ監視実行</button>
       {% if auth_enabled %}
         <a href="{{ url_for('logout') }}" class="btn btn-outline btn-sm">ログアウト</a>
@@ -448,8 +452,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <td>{{ s.interval_sec }}s</td>
             <td>{{ s.last_checked_str }}</td>
             <td>
-              {% if s.fail_count > 0 %}
+              {% if s.paused %}
+                <span class="badge b-paused">一時停止</span>
+              {% elif s.fail_count > 0 %}
                 <span class="badge b-fail">失敗 {{ s.fail_count }}</span>
+                {% if s.last_error %}
+                  <div class="err-reason" title="{{ s.last_error }}">{{ s.last_error[:45] }}</div>
+                {% endif %}
               {% else %}
                 <span class="badge b-ok">正常</span>
               {% endif %}
@@ -457,6 +466,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <td>
               <div class="actions">
                 <a href="{{ url_for('edit_site', site_id=s.id) }}" class="btn btn-muted btn-sm">編集</a>
+                <form action="{{ url_for('toggle_pause', site_id=s.id) }}" method="post" style="margin:0;">
+                  <button type="submit" class="btn-outline btn-sm" title="{{ '監視を再開' if s.paused else '監視を一時停止（既出履歴は保持）' }}">{{ '▶️ 再開' if s.paused else '⏸️ 停止' }}</button>
+                </form>
                 {% if s.fail_count > 0 %}
                 <form action="{{ url_for('reset_fail', site_id=s.id) }}" method="post" style="margin:0;">
                   <button type="submit" class="btn-outline btn-sm" title="失敗回数を0にリセット">リセット</button>
@@ -595,6 +607,25 @@ async function runMonitorNow() {
   setStatus('global_status', 'info', '⏳ GitHub Actions へ即時監視リクエストを送信中...');
   try {
     const resp = await fetch('/api/run_now', {method: 'POST'});
+    const data = await resp.json();
+    if (data.ok) {
+      setStatus('global_status', 'ok', `✅ ${data.message}`);
+    } else {
+      setStatus('global_status', 'err', `⚠️ ${data.error}`);
+    }
+  } catch (e) {
+    setStatus('global_status', 'err', `❌ 通信エラー: ${e}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runAutoRepair() {
+  const btn = document.getElementById('btn_auto_repair');
+  btn.disabled = true;
+  setStatus('global_status', 'info', '⏳ GitHub Actions へ自動修復リクエストを送信中...');
+  try {
+    const resp = await fetch('/api/auto_repair', {method: 'POST'});
     const data = await resp.json();
     if (data.ok) {
       setStatus('global_status', 'ok', `✅ ${data.message}`);
@@ -834,7 +865,9 @@ def index():
                    COALESCE(s.priority_keywords, ''),
                    COALESCE(s.exclude_keywords, ''),
                    COALESCE(s.webhook_url, ''),
-                   COALESCE(s.priority_webhook_url, '')
+                   COALESCE(s.priority_webhook_url, ''),
+                   COALESCE(s.last_error, ''),
+                   COALESCE(s.paused, 0)
             FROM sites s
             ORDER BY s.id DESC
             """
@@ -846,9 +879,10 @@ def index():
         seen_total = 0
         for r in rows:
             sel = (r[3] or "").strip()
+            paused_flag = bool(int(r[17] or 0))
             if sel in (monitor.SHOPIFY_MARKER, monitor.ACRNM_MARKER):
                 fast_http_cnt += 1
-            if int(r[9] or 0) > 0:
+            if not paused_flag and int(r[9] or 0) > 0:
                 failing_cnt += 1
             seen_total += int(r[7] or 0)
             has_kw = bool((r[11] or "").strip() or (r[12] or "").strip() or (r[13] or "").strip())
@@ -867,6 +901,8 @@ def index():
                     "fail_count": int(r[9] or 0),
                     "has_kw": has_kw,
                     "has_wh": has_wh,
+                    "last_error": r[16] or "",
+                    "paused": paused_flag,
                 }
             )
 
@@ -1033,10 +1069,22 @@ def reset_fail(site_id: int):
     with closing(db.connect_db(monitor.DB_FILE)) as conn:
         db.prepare_db(conn)
         conn.execute(
-            "UPDATE sites SET fail_count = 0, last_repair_attempt = 0 WHERE id = ?",
+            "UPDATE sites SET fail_count = 0, last_repair_attempt = 0, last_error = '' WHERE id = ?",
             (site_id,),
         )
         conn.commit()
+    return redirect(url_for("index"))
+
+
+@app.route("/toggle_pause/<int:site_id>", methods=["POST"])
+def toggle_pause(site_id: int):
+    with closing(db.connect_db(monitor.DB_FILE)) as conn:
+        db.prepare_db(conn)
+        row = conn.execute("SELECT COALESCE(paused, 0) FROM sites WHERE id = ?", (site_id,)).fetchone()
+        if row is not None:
+            new_paused = 0 if int(row[0] or 0) else 1
+            conn.execute("UPDATE sites SET paused = ? WHERE id = ?", (new_paused, site_id))
+            conn.commit()
     return redirect(url_for("index"))
 
 
@@ -1063,6 +1111,22 @@ def api_run_now():
     return jsonify({
         "ok": True,
         "message": "GitHub Actions で全サイト即時監視を開始しました（数十秒〜数分で結果が反映されます）。",
+    })
+
+
+@app.route("/api/auto_repair", methods=["POST"])
+def api_auto_repair():
+    if not _has_github_actions():
+        return jsonify({
+            "ok": False,
+            "error": "GITHUB_TOKEN と GITHUB_REPO をVercelの環境変数に設定すると手動実行できます。",
+        }), 400
+    ok, err = _dispatch_github_workflow("auto-repair.yml", {"min_fail": "1", "notify_all": "true"})
+    if not ok:
+        return jsonify({"ok": False, "error": err}), 502
+    return jsonify({
+        "ok": True,
+        "message": "GitHub Actions で失敗サイトの自動修復を開始しました（完了後にDiscordと画面へ反映されます）。",
     })
 
 

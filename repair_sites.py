@@ -232,7 +232,9 @@ def _fetch_site_row(site_id: int) -> dict | None:
                    COALESCE(s.interval_sec, 600),
                    COALESCE(s.fail_count, 0),
                    COALESCE(s.last_checked, 0),
-                   (SELECT COUNT(*) FROM seen_items si WHERE si.site_id = s.id) AS seen_count
+                   (SELECT COUNT(*) FROM seen_items si WHERE si.site_id = s.id) AS seen_count,
+                   COALESCE(s.last_error, ''),
+                   COALESCE(s.paused, 0)
             FROM sites s
             WHERE s.id = ?
             """,
@@ -251,10 +253,17 @@ def _fetch_site_row(site_id: int) -> dict | None:
         "fail_count": row[7],
         "last_checked": row[8],
         "seen_count": row[9],
+        "last_error": row[10],
+        "paused": row[11],
     }
 
 
-def _fetch_sites(min_fail: int = 1, show_all: bool = False, site_id: int | None = None) -> list[dict]:
+def _fetch_sites(
+    min_fail: int = 1,
+    show_all: bool = False,
+    site_id: int | None = None,
+    include_paused: bool = False,
+) -> list[dict]:
     with closing(monitor.connect_db(monitor.DB_FILE)) as conn:
         monitor.prepare_db(conn)
         if site_id is not None:
@@ -266,7 +275,9 @@ def _fetch_sites(min_fail: int = 1, show_all: bool = False, site_id: int | None 
                        COALESCE(s.interval_sec, 600),
                        COALESCE(s.fail_count, 0),
                        COALESCE(s.last_checked, 0),
-                       (SELECT COUNT(*) FROM seen_items si WHERE si.site_id = s.id) AS seen_count
+                       (SELECT COUNT(*) FROM seen_items si WHERE si.site_id = s.id) AS seen_count,
+                       COALESCE(s.last_error, ''),
+                       COALESCE(s.paused, 0)
                 FROM sites s
                 WHERE s.id = ?
                 """,
@@ -281,23 +292,28 @@ def _fetch_sites(min_fail: int = 1, show_all: bool = False, site_id: int | None 
                        COALESCE(s.interval_sec, 600),
                        COALESCE(s.fail_count, 0),
                        COALESCE(s.last_checked, 0),
-                       (SELECT COUNT(*) FROM seen_items si WHERE si.site_id = s.id) AS seen_count
+                       (SELECT COUNT(*) FROM seen_items si WHERE si.site_id = s.id) AS seen_count,
+                       COALESCE(s.last_error, ''),
+                       COALESCE(s.paused, 0)
                 FROM sites s
                 ORDER BY s.fail_count DESC, s.id DESC
                 """
             ).fetchall()
         else:
+            pause_filter = "" if include_paused else "AND COALESCE(s.paused, 0) = 0"
             rows = conn.execute(
-                """
+                f"""
                 SELECT s.id, s.site_name, s.url, s.selector,
                        COALESCE(s.mode, 'new_only'),
                        COALESCE(s.timeout_ms, 10000),
                        COALESCE(s.interval_sec, 600),
                        COALESCE(s.fail_count, 0),
                        COALESCE(s.last_checked, 0),
-                       (SELECT COUNT(*) FROM seen_items si WHERE si.site_id = s.id) AS seen_count
+                       (SELECT COUNT(*) FROM seen_items si WHERE si.site_id = s.id) AS seen_count,
+                       COALESCE(s.last_error, ''),
+                       COALESCE(s.paused, 0)
                 FROM sites s
-                WHERE COALESCE(s.fail_count, 0) >= ?
+                WHERE COALESCE(s.fail_count, 0) >= ? {pause_filter}
                 ORDER BY s.fail_count DESC, s.id DESC
                 """,
                 (min_fail,),
@@ -315,6 +331,8 @@ def _fetch_sites(min_fail: int = 1, show_all: bool = False, site_id: int | None 
             "fail_count": r[7],
             "last_checked": r[8],
             "seen_count": r[9],
+            "last_error": r[10],
+            "paused": r[11],
         }
         for r in rows
     ]
@@ -334,8 +352,8 @@ def _apply_repaired_selector(
         conn.execute(
             """
             UPDATE sites
-            SET url = ?, selector = ?, timeout_ms = ?, fail_count = 0,
-                last_value = ?, last_checked = ?, etag = '', last_modified = ''
+            SET url = ?, selector = ?, timeout_ms = ?, fail_count = 0, last_repair_attempt = 0,
+                last_error = '', last_value = ?, last_checked = ?, etag = '', last_modified = ''
             WHERE id = ?
             """,
             (new_url, new_selector, int(new_timeout_ms), snap_json, time.time(), site_id),
@@ -347,8 +365,18 @@ def _reset_fail_count_only(site_id: int) -> None:
     with closing(monitor.connect_db(monitor.DB_FILE)) as conn:
         monitor.prepare_db(conn)
         conn.execute(
-            "UPDATE sites SET fail_count = 0, last_checked = ? WHERE id = ?",
+            "UPDATE sites SET fail_count = 0, last_repair_attempt = 0, last_error = '', last_checked = ? WHERE id = ?",
             (time.time(), site_id),
+        )
+        conn.commit()
+
+
+def _record_site_error(site_id: int, error_msg: str) -> None:
+    with closing(monitor.connect_db(monitor.DB_FILE)) as conn:
+        monitor.prepare_db(conn)
+        conn.execute(
+            "UPDATE sites SET last_error = ?, last_repair_attempt = ? WHERE id = ?",
+            ((error_msg or "")[:300], time.time(), site_id),
         )
         conn.commit()
 
@@ -474,8 +502,49 @@ def cmd_apply(args: argparse.Namespace) -> int:
     return 0
 
 
+ANY_CHANGE_PRICE_CANDIDATES = (
+    "#lblSellingPrice",
+    '[itemprop="price"]',
+    '[data-testid*="price"]',
+    ".product-price",
+    ".price",
+)
+
+
+def _send_auto_repair_summary_discord(results: list[dict], notify_all: bool = False) -> bool:
+    webhook_url = _get_notify_webhook_url()
+    if not webhook_url or not results:
+        return False
+
+    recovered = [r for r in results if r.get("status") == "recovered"]
+    repaired = [r for r in results if r.get("status") == "repaired"]
+    unresolved = [r for r in results if r.get("status") == "needs_manual_diagnosis"]
+
+    if not notify_all and not recovered and not repaired:
+        return False
+
+    lines: list[str] = []
+    for r in repaired:
+        lines.append(
+            f"🔧 **自動修復**: {r['site_name']} (`{r['old_selector']}` ➡️ `{r.get('new_selector', '')}` / {r.get('count', 0)}件)"
+        )
+    for r in recovered:
+        lines.append(f"✅ **自然復旧**: {r['site_name']} ({r.get('count', 0)}件)")
+    for r in unresolved:
+        reason = r.get("short_reason") or r.get("initial_error") or "原因不明"
+        lines.append(f"⚠️ **未復旧**: {r['site_name']}（{reason[:80]}）")
+
+    color = 0x10B981 if (repaired or recovered) and not unresolved else (0xF59E0B if (repaired or recovered) else 0xEF4444)
+    embed = {
+        "title": "🔧 監視サイト クラウド自動修復レポート",
+        "description": "\n".join(lines)[:3800],
+        "color": color,
+    }
+    return bool(monitor.post_discord_webhook({"embeds": [embed]}, webhook_url=webhook_url))
+
+
 def cmd_auto_repair(args: argparse.Namespace) -> int:
-    targets = _fetch_sites(min_fail=args.min_fail, site_id=args.site_id)
+    targets = _fetch_sites(min_fail=args.min_fail, site_id=args.site_id, include_paused=bool(args.site_id))
     results: list[dict] = []
 
     for site in targets:
@@ -504,11 +573,75 @@ def cmd_auto_repair(args: argparse.Namespace) -> int:
             )
             continue
 
-        # 2) new_only かつ Gemini 利用可能なら自動判定を試行
+        initial_err = live.get("error") or ""
+        is_blocked = monitor.is_bot_block_error(initial_err)
+
+        # 2) 詳細診断（リダイレクト先・Botブロック確認）
+        diag = _diagnose_page(url, selector, timeout_ms=timeout_ms, html_limit=12000)
+        final_url = (diag.get("final_url") or url).strip()
+        block_reason = (diag.get("block_reason") or "").strip()
+        if block_reason or monitor.is_bot_block_error(block_reason):
+            is_blocked = True
+
+        # 2a) 恒久リダイレクト（HTTP 200 かつ Botブロックなし）で新URLで取れる場合は自動追従
+        if not is_blocked and final_url and final_url != url and diag.get("http_status") == 200:
+            redir_live = _live_fetch_items(final_url, selector, timeout_ms=timeout_ms)
+            if redir_live["ok"] and redir_live["count"] > 0:
+                if not args.dry_run:
+                    _apply_repaired_selector(site_id, final_url, selector, int(site["timeout_ms"]), redir_live["items"])
+                results.append(
+                    {
+                        "site_id": site_id,
+                        "site_name": name,
+                        "url": final_url,
+                        "old_selector": selector,
+                        "new_selector": selector,
+                        "status": "repaired",
+                        "count": redir_live["count"],
+                        "samples": redir_live["samples"],
+                        "reason": f"リダイレクト先URLへ自動更新: {final_url}",
+                        "dry_run": args.dry_run,
+                    }
+                )
+                continue
+
+        # 3) Botブロックされていない場合のみ自動修復を試行
         gemini_error = ""
-        if site["mode"] == "new_only" and monitor.GEMINI_API_KEY and monitor.genai is not None:
+        if is_blocked:
+            gemini_error = f"Bot対策のため自動修復スキップ: {block_reason or initial_err}"
+        elif site["mode"] == "any_change":
+            repaired_single = False
+            for cand in ANY_CHANGE_PRICE_CANDIDATES:
+                if cand == selector:
+                    continue
+                cand_live = _live_fetch_items(final_url or url, cand, timeout_ms=timeout_ms)
+                if cand_live["ok"] and cand_live["count"] > 0:
+                    if not args.dry_run:
+                        _apply_repaired_selector(
+                            site_id, final_url or url, cand, int(site["timeout_ms"]), cand_live["items"]
+                        )
+                    results.append(
+                        {
+                            "site_id": site_id,
+                            "site_name": name,
+                            "url": final_url or url,
+                            "old_selector": selector,
+                            "new_selector": cand,
+                            "status": "repaired",
+                            "count": cand_live["count"],
+                            "samples": cand_live["samples"],
+                            "reason": f"any_change 価格セレクタ自動検出: {cand}",
+                            "dry_run": args.dry_run,
+                        }
+                    )
+                    repaired_single = True
+                    break
+            if repaired_single:
+                continue
+        elif site["mode"] == "new_only" and monitor.GEMINI_API_KEY and monitor.genai is not None:
+            target_url = final_url if (final_url and diag.get("http_status") == 200) else url
             try:
-                rep = monitor.detect_selector_with_gemini(url, timeout_ms=timeout_ms)
+                rep = monitor.detect_selector_with_gemini(target_url, timeout_ms=timeout_ms)
             except Exception as e:
                 rep = {"ok": False, "error": str(e)}
 
@@ -516,12 +649,12 @@ def cmd_auto_repair(args: argparse.Namespace) -> int:
                 new_sel = rep["selector"]
                 rep_items = rep["items"]
                 if not args.dry_run:
-                    _apply_repaired_selector(site_id, url, new_sel, int(site["timeout_ms"]), rep_items)
+                    _apply_repaired_selector(site_id, target_url, new_sel, int(site["timeout_ms"]), rep_items)
                 results.append(
                     {
                         "site_id": site_id,
                         "site_name": name,
-                        "url": url,
+                        "url": target_url,
                         "old_selector": selector,
                         "new_selector": new_sel,
                         "status": "repaired",
@@ -536,8 +669,17 @@ def cmd_auto_repair(args: argparse.Namespace) -> int:
         elif site["mode"] == "new_only":
             gemini_error = "GEMINI_API_KEY または google-genai が利用不可"
 
-        # 3) 自動判定不可または any_change は詳細診断情報を付与
-        diag = _diagnose_page(url, selector, timeout_ms=timeout_ms, html_limit=12000)
+        # 4) 未復旧: 診断結果をDBの last_error に記録
+        if block_reason:
+            short_reason = f"Bot対策: {block_reason}"
+        elif "timeout" in initial_err.lower() or "timed out" in initial_err.lower():
+            short_reason = "接続タイムアウト"
+        else:
+            short_reason = (gemini_error or initial_err or "取得失敗")[:200]
+
+        if not args.dry_run:
+            _record_site_error(site_id, short_reason)
+
         results.append(
             {
                 "site_id": site_id,
@@ -547,17 +689,23 @@ def cmd_auto_repair(args: argparse.Namespace) -> int:
                 "mode": site["mode"],
                 "fail_count": site["fail_count"],
                 "status": "needs_manual_diagnosis",
-                "initial_error": live.get("error") or "",
+                "short_reason": short_reason,
+                "initial_error": initial_err,
                 "gemini_error": gemini_error,
                 "diagnosis": diag,
             }
         )
+
+    discord_sent = False
+    if args.notify_discord and not args.dry_run:
+        discord_sent = _send_auto_repair_summary_discord(results, notify_all=args.notify_all)
 
     print(
         json.dumps(
             {
                 "checked": len(targets),
                 "dry_run": args.dry_run,
+                "discord_sent": discord_sent,
                 "results": results,
             },
             ensure_ascii=False,
@@ -688,6 +836,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--site-id", type=int, default=None, help="特定 site_id のみ対象")
     p_auto.add_argument("--min-fail", type=int, default=1, help="対象とする最小 fail_count（既定: 1）")
     p_auto.add_argument("--dry-run", action="store_true", help="DBを更新せず検証・診断のみ行う")
+    p_auto.add_argument("--notify-discord", action="store_true", help="修復/復旧結果をDiscordへ通知")
+    p_auto.add_argument("--notify-all", action="store_true", help="未復旧のみでもDiscord通知を送信")
     p_auto.set_defaults(func=cmd_auto_repair)
 
     p_notify = sub.add_parser("notify", help="修復レポートJSONをDiscord Webhookへ送信")

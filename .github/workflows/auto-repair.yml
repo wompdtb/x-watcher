@@ -1,0 +1,73 @@
+name: Auto Repair Failing Sites
+
+on:
+  schedule:
+    # 6時間おきに失敗サイトを自動再テスト・リダイレクト追従・Gemini自動修復
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      min_fail:
+        description: '自動修復対象の最小連続失敗回数'
+        required: false
+        default: '3'
+        type: string
+      notify_all:
+        description: '未復旧のみの場合もDiscordへ通知する'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: x-watcher-auto-repair
+  cancel-in-progress: false
+
+jobs:
+  auto-repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-worker.txt
+
+      - name: Install worker dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-worker.txt
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements-worker.txt') }}
+
+      - name: Install Chromium (with system deps)
+        run: playwright install chromium --with-deps
+
+      - name: Run auto-repair on failing sites
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_PRIORITY_WEBHOOK_URL: ${{ secrets.DISCORD_PRIORITY_WEBHOOK_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          PLAYWRIGHT_HEADLESS: '1'
+        run: |
+          MIN_FAIL="${{ inputs.min_fail }}"
+          if [ -z "$MIN_FAIL" ]; then
+            MIN_FAIL="3"
+          fi
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.notify_all }}" = "true" ]; then
+            EXTRA_FLAGS="--notify-all"
+          fi
+          python repair_sites.py auto-repair --min-fail "$MIN_FAIL" --notify-discord $EXTRA_FLAGS

@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS public.sites (
     priority_webhook_url TEXT DEFAULT '',
     etag TEXT DEFAULT '',
     last_modified TEXT DEFAULT '',
-    last_repair_attempt DOUBLE PRECISION DEFAULT 0
+    last_repair_attempt DOUBLE PRECISION DEFAULT 0,
+    last_error TEXT DEFAULT '',
+    paused INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS public.seen_items (

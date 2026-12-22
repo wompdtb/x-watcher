@@ -248,7 +248,9 @@ def prepare_db(conn: DBConnection) -> bool:
                 priority_webhook_url TEXT DEFAULT '',
                 etag TEXT DEFAULT '',
                 last_modified TEXT DEFAULT '',
-                last_repair_attempt DOUBLE PRECISION DEFAULT 0
+                last_repair_attempt DOUBLE PRECISION DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                paused INTEGER DEFAULT 0
             )
             """
         )
@@ -276,7 +278,9 @@ def prepare_db(conn: DBConnection) -> bool:
                 priority_webhook_url TEXT DEFAULT '',
                 etag TEXT DEFAULT '',
                 last_modified TEXT DEFAULT '',
-                last_repair_attempt REAL DEFAULT 0
+                last_repair_attempt REAL DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                paused INTEGER DEFAULT 0
             )
             """
         )
@@ -299,6 +303,8 @@ def prepare_db(conn: DBConnection) -> bool:
         "etag": "TEXT DEFAULT ''",
         "last_modified": "TEXT DEFAULT ''",
         "last_repair_attempt": f"{float_type} DEFAULT 0",
+        "last_error": "TEXT DEFAULT ''",
+        "paused": "INTEGER DEFAULT 0",
     }
     for col, definition in site_migrations.items():
         if col not in site_cols:

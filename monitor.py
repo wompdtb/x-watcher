@@ -1605,17 +1605,47 @@ def _fetch_fast_http_task(site_row: tuple, has_seen: bool) -> tuple[int, dict]:
     return site_id, res
 
 
+BOT_BLOCK_KEYWORDS = (
+    "bot対策",
+    "akamai",
+    "http 403",
+    "cloudflare",
+    "captcha",
+    "access denied",
+    "reference bot",
+)
+
+
+def is_bot_block_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(tok in low for tok in BOT_BLOCK_KEYWORDS)
+
+
+def effective_check_interval(base_interval: int, fail_count: int, last_error: str = "") -> int:
+    base = max(1, int(base_interval or 600))
+    fc = int(fail_count or 0)
+    if fc < 5:
+        return base
+    if is_bot_block_error(last_error):
+        return max(base, 86400)  # Botブロック時は24時間おきに自動再確認
+    return min(21600, max(base, 600 * (2 ** min(fc - 5, 5))))  # その他は最大6時間おき
+
+
 def _should_attempt_auto_repair(
     next_fail_count: int,
     last_repair_attempt: float,
     mode: str,
     now_ts: float | None = None,
+    fetch_err: str = "",
 ) -> tuple[bool, bool]:
     """
     自動修復を試行すべきかと、日次再試行かどうかを返す -> (should_repair, is_daily_retry)
+    - Botブロックエラー時は Gemini API を無駄呼びしないため False を返す
     - 初回: next_fail_count == FAIL_NOTIFY_THRESHOLD
     - 日次再試行: next_fail_count > FAIL_NOTIFY_THRESHOLD かつ前回試行から DAILY_REPAIR_RETRY_SEC 以上経過
     """
+    if fetch_err and is_bot_block_error(fetch_err):
+        return False, False
     if mode != "new_only" or not GEMINI_API_KEY or genai is None:
         return False, False
     if next_fail_count == FAIL_NOTIFY_THRESHOLD:
@@ -1644,7 +1674,7 @@ def _process_site_result(
         notify_restock, notify_sold_out_new,
         site_webhook, site_priority_webhook,
         old_etag, old_last_mod, last_repair_attempt,
-    ) = r
+    ) = r[:20]
     selector = (selector or "").strip()
     status = res.get("status")
 
@@ -1662,7 +1692,7 @@ def _process_site_result(
     # 2-a) 304 Not Modified
     if status == "not_modified":
         cur.execute(
-            "UPDATE sites SET fail_count = 0, last_repair_attempt = 0, last_checked = ?, etag = ?, last_modified = ? WHERE id = ?",
+            "UPDATE sites SET fail_count = 0, last_repair_attempt = 0, last_error = '', last_checked = ?, etag = ?, last_modified = ? WHERE id = ?",
             (time.time(), res.get("etag") or old_etag, res.get("last_modified") or old_last_mod, site_id),
         )
         conn.commit()
@@ -1673,17 +1703,18 @@ def _process_site_result(
     new_items = res.get("items") or {}
     if status != "ok" or not new_items:
         fetch_err = res.get("error") or "商品を取得できませんでした"
+        short_err = fetch_err[:300]
         fail_count += 1
         now_ts = time.time()
         if repair_attempted:
             cur.execute(
-                "UPDATE sites SET fail_count = ?, last_checked = ?, last_repair_attempt = ? WHERE id = ?",
-                (fail_count, now_ts, now_ts, site_id),
+                "UPDATE sites SET fail_count = ?, last_checked = ?, last_repair_attempt = ?, last_error = ? WHERE id = ?",
+                (fail_count, now_ts, now_ts, short_err, site_id),
             )
         else:
             cur.execute(
-                "UPDATE sites SET fail_count = ?, last_checked = ? WHERE id = ?",
-                (fail_count, now_ts, site_id),
+                "UPDATE sites SET fail_count = ?, last_checked = ?, last_error = ? WHERE id = ?",
+                (fail_count, now_ts, short_err, site_id),
             )
         conn.commit()
         print(f"  -> [{name}] 取得失敗 ({fail_count}回連続): {fetch_err}")
@@ -1698,7 +1729,7 @@ def _process_site_result(
                 cur.execute(
                     """
                     UPDATE sites
-                    SET selector = ?, fail_count = 0, last_repair_attempt = 0, last_value = ?, etag = '', last_modified = ''
+                    SET selector = ?, fail_count = 0, last_repair_attempt = 0, last_error = '', last_value = ?, etag = '', last_modified = ''
                     WHERE id = ?
                     """,
                     (new_sel, snap_json, site_id),
@@ -1964,7 +1995,7 @@ def _process_site_result(
     cur.execute(
         """
         UPDATE sites
-        SET last_value = ?, fail_count = 0, last_repair_attempt = 0, last_checked = ?, etag = ?, last_modified = ?
+        SET last_value = ?, fail_count = 0, last_repair_attempt = 0, last_error = '', last_checked = ?, etag = ?, last_modified = ?
         WHERE id = ?
         """,
         (snap_json, time.time(), res.get("etag") or "", res.get("last_modified") or "", site_id),
@@ -1991,14 +2022,19 @@ def check_all(force: bool = False, http_only: bool = False) -> None:
                    COALESCE(exclude_keywords, ''), COALESCE(notify_restock, 1),
                    COALESCE(notify_sold_out_new, 0), COALESCE(webhook_url, ''),
                    COALESCE(priority_webhook_url, ''), COALESCE(etag, ''),
-                   COALESCE(last_modified, ''), COALESCE(last_repair_attempt, 0)
+                   COALESCE(last_modified, ''), COALESCE(last_repair_attempt, 0),
+                   COALESCE(last_error, ''), COALESCE(paused, 0)
             FROM sites
             ORDER BY id ASC
             """
         ).fetchall()
 
         now = time.time()
-        due_targets = [r for r in rows if force or (now - r[7] >= r[6])]
+        due_targets = [
+            r for r in rows
+            if int(r[21] or 0) == 0
+            and (force or (now - r[7] >= effective_check_interval(r[6], r[8], r[20])))
+        ]
         if not due_targets:
             return
 
@@ -2036,7 +2072,8 @@ def check_all(force: bool = False, http_only: bool = False) -> None:
                 res = fast_results.get(sid, {"status": "error", "error": "取得結果なし"})
                 if res.get("status") not in ("ok", "not_modified"):
                     should_repair, is_daily_retry = _should_attempt_auto_repair(
-                        fail_count + 1, last_repair_attempt, mode, now
+                        fail_count + 1, last_repair_attempt, mode, now,
+                        fetch_err=res.get("error") or "",
                     )
                 else:
                     should_repair, is_daily_retry = False, False
@@ -2073,7 +2110,10 @@ def check_all(force: bool = False, http_only: bool = False) -> None:
 
                         rep = None
                         should_repair, is_daily_retry = (
-                            _should_attempt_auto_repair(fail_count + 1, last_repair_attempt, mode, now)
+                            _should_attempt_auto_repair(
+                                fail_count + 1, last_repair_attempt, mode, now,
+                                fetch_err=pw_res.get("error") or "",
+                            )
                             if pw_res["status"] == "error"
                             else (False, False)
                         )
